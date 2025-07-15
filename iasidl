@@ -264,7 +264,8 @@ clean    - Clean leftover work directories
 
 Configuration file
 ==================
-Sourced shell script with KEY=VALUE syntax
+The configuration file is a shell script fragment that is sourced.
+Basically it has KEY=VALUE syntax.
 
 Keys:
   WORK_DIR                - Work directory
@@ -274,8 +275,12 @@ Keys:
                             placed
   CURL_MAX_TIME           - Download time limit, in seconds, for each
                             individual file
-  EUMETSAT_API_CRED_PATH  - Path to file containing your API credentials, see
-                            https://api.eumetsat.int/api-key/
+  EUMETSAT_API_CRED_PATH  - Path to file containing your API credentials
+                            Go to
+                              https://api.eumetsat.int/api-key/
+                            and create a text file with one single line
+                            containing your consumer key, a space, then your
+                            consumer secret
   HEADER_ONLY             - If 1 only download the first 4096 bytes of each file
   EUMETSAT_BASE_L1C       - Base URL for donwloading L1C files
   EUMETSAT_BASE_L2        - Base URL for downloading L2 files
