@@ -133,16 +133,37 @@ product_type() {
     esac
 }
 
+delete_work_dir() {
+    local work=$1
+
+    if [[ -z $work ]]; then
+        fail "Empty work directory"
+    fi
+    
+    if [[ -e $work/.this_is_a_work_dir ]]; then
+	trace "Cleaning work directory $work"
+        rm -rf $work
+    else
+	if rmdir $work ; then
+	    trace "Removed empty directory $work"
+	else
+	    fail "Directory $work does not contain the marker file and is not empty"
+	fi
+    fi
+}
+
 do_iasi() {
     local id=$1
     local work=$WORK_DIR/$id
 
     product_type $id
     trace "Product type is $ptyp"
-    
+
     mkdir -p $work
     touch $work/.this_is_a_work_dir
 
+    load_eumetsat_api_auth
+    
     local url="$EUMETSAT_BASE[$ptyp]/$id/entry?name=$id.nat"
 
     trace "Need NAT file from $url"
@@ -151,7 +172,7 @@ do_iasi() {
     mkdir -p $IASI_SAVE
 
     local nat_out=$IASI_SAVE/$id
-    local nat_out_tmp=$IASI_SAVE/$id.tmp
+    local nat_out_tmp=$work/$id.tmp
     local curl_stderr=$work/.curl_stderr
     local rc
     
@@ -189,6 +210,7 @@ do_iasi() {
 		mv $nat_out_tmp $nat_out
                 (( num_downloaded ++ )) || true
 		confirm_eumetsat_api_token
+                delete_work_dir $work
 		break
 	    else
 		rm -f $nat_out_tmp
@@ -229,6 +251,10 @@ download - Download one or more L1C or L2 files.
     --id-file FILE  - Load product IDs from given file (can be used
                     multiple times)
     ID              - Add a product ID
+
+clean    - Clean leftover work directories
+  Arguments:
+    --config CONFIG - Path to configuration file, mandatory
 
 Configuration file
 ==================
@@ -352,6 +378,57 @@ subcmd_download() {
     fi
 }
 
+subcmd_clean() {
+    local config
+
+    while [[ $# -gt 0 ]]; do
+	case $1 in
+	    --config)
+		if (( $# >= 2 )); then
+		    if [[ -z $config ]]; then
+			msg "Configuration file: $2"
+			config=$2
+			shift 2
+		    else
+			fail "--config already specified"
+		    fi
+		else
+		    fail "--config requires an argument"
+		fi
+		;;
+            *)
+                fail "Unhandled option $1"
+                ;;
+        esac
+    done
+
+    if [[ -z $config ]]; then
+        fail "Missing --config argument"
+    fi
+
+    if [[ -f $config ]]; then
+        msg "Sourcing configuration file from $config"
+        source $config
+    else
+        fail "Configuration file $config not found or is not a regular file"
+    fi
+
+    if [[ -e $WORK_DIR ]]; then
+        local d
+        local n=0
+
+        msg "Cleaning work directories under $WORK_DIR"
+        for d in $WORK_DIR/IASI*(/N) ; do
+            delete_work_dir $d
+            (( n++ )) || true
+        done
+
+        msg "Number of directories cleaned: $n"
+    else
+        fail "Work directory $WORK_DIR does not exist or is not a directory"
+    fi
+}
+
 if [[ $# = 0 ]]; then
     fail "Specify subcommand (help or download)"
 fi
@@ -373,5 +450,6 @@ shift
 case $subcmd in
     help) subcmd_help $*;;
     download) subcmd_download $*;;
+    clean) subcmd_clean $*;;
     *) fail "Unknown subcommand $subcmd; try --help"
 esac
