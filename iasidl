@@ -85,11 +85,17 @@ confirm_eumetsat_api_token() {
 
 load_eumetsat_api_auth() {
     if [[ -z $EUMETSAT_API_AUTH ]]; then
-        if [[ -f $EUMETSAT_API_AUTH_PATH ]]; then
-            EUMETSAT_API_AUTH=$(cat $EUMETSAT_API_AUTH_PATH)
-            msg "Loaded API AUTH from $EUMETSAT_API_AUTH_PATH"
+        if [[ -f $EUMETSAT_API_CRED_PATH ]]; then
+            msg "Reading API credentials from $EUMETSAT_API_CRED_PATH"
+            local key secret
+            read key secret < $EUMETSAT_API_CRED_PATH || true
+            if [[ -n $key ]] && [[ -n $secret ]] ; then
+                EUMETSAT_API_AUTH=$(echo -n $key:$secret | base64 | tr -d '\n')
+            else
+                fail "Can't read credential file $EUMETSAT_API_CRED_PATH"
+            fi
         else
-            fail "Cannot load EUMETSAT API AUTH from file $EUMETSAT_API_AUTH_PATH"
+            fail "Could not find EUMETSAT credential file at $EUMETSAT_API_AUTH_PATH"
         fi
     fi
 }
@@ -268,7 +274,7 @@ Keys:
                             placed
   CURL_MAX_TIME           - Download time limit, in seconds, for each
                             individual file
-  EUMETSAT_API_AUTH_PATH  - Path to file containing your API auth key, see
+  EUMETSAT_API_CRED_PATH  - Path to file containing your API credentials, see
                             https://api.eumetsat.int/api-key/
   HEADER_ONLY             - If 1 only download the first 4096 bytes of each file
   EUMETSAT_BASE_L1C       - Base URL for donwloading L1C files
