@@ -1,0 +1,377 @@
+#!/bin/zsh
+
+set -e
+
+progname=$0
+error_log_file=${error_log_file:-/dev/null}
+log_file=${log_file:-/dev/null}
+
+delay_min=2.0
+delay_max=30
+delay_alpha=1.05
+delay_pause=30
+#delay=$delay_min
+delay=4.8828125
+
+throttle_min=60
+throttle_max=3600
+throttle_current=$throttle_min
+
+num_errors=0
+num_downloaded=0
+
+fail() {
+    echo "FAILURE: $*" >&2
+    echo "$(date -Iseconds) FAILURE: $*" >>$error_log_file
+    echo "$(date -Iseconds) FAILURE: $*" >>$log_file
+    exit 1
+}
+
+msg() {
+    echo "- $*"
+    echo "$(date -Iseconds) MSG: $*" >>$log_file
+}
+
+msg2() {
+    echo "  $*"
+    echo "$(date -Iseconds) MSG: $*" >>$log_file
+}
+
+error() {
+    num_errors=$(( num_errors + 1 ))
+    echo "$(date -Iseconds) ERROR: $*" >>$error_log_file
+    echo "ERROR: $*"
+}
+
+trace() {
+    if [ "$TRACE" = 1 ]; then
+	echo "$(date -Iseconds) TRACE: $*" >>$log_file
+	echo "TRACE: $*"
+    fi
+}
+
+throttle_fail() {
+    throttle_current=$((throttle_current * 2))
+    if [ $throttle_current -gt $throttle_max ]; then
+	throttle_current=$throttle_max
+    fi
+    msg "Throttling for $throttle_current seconds..."
+    sleep $throttle_current
+}
+
+throttle_ok() {
+    throttle_current=$((throttle_current / 2))
+    if [ $throttle_current -lt $throttle_min ]; then
+	throttle_current=$throttle_min
+    fi
+}
+
+eumetsat_api_token_drop_count=0
+
+drop_eumetsat_api_token() {
+    msg "Dropping EUMETSAT API token"
+    if [ $eumetsat_api_token_drop_count != 0 ] ; then
+	msg "Already dropped token, going into timeout"
+	throttle_fail
+    fi
+    EUMETSAT_API_TOKEN=
+    EUMETSAT_API_TOKEN_T=
+}
+
+confirm_eumetsat_api_token() {
+    eumetsat_api_token_drop_count=0
+    throttle_ok
+}
+
+load_eumetsat_api_auth() {
+    if [[ -z $EUMETSAT_API_AUTH ]]; then
+        if [[ -f $EUMETSAT_API_AUTH_PATH ]]; then
+            EUMETSAT_API_AUTH=$(cat $EUMETSAT_API_AUTH_PATH)
+            msg "Loaded API AUTH from $EUMETSAT_API_AUTH_PATH"
+        else
+            fail "Cannot load EUMETSAT API AUTH from file $EUMETSAT_API_AUTH_PATH"
+        fi
+    fi
+}
+
+refresh_eumetsat_api_token() {
+    load_eumetsat_api_auth
+    
+    if curl -q -f -k -d "grant_type=client_credentials" \
+	    -H "Authorization: Basic $EUMETSAT_API_AUTH" \
+	    https://api.eumetsat.int/token >$WORK_DIR/eumetsat_api.token ; then
+	EUMETSAT_API_TOKEN=$(sed -ne 's/^.*"access_token":"\([0-9a-z-]\+\)\".*$/\1/p' $WORK_DIR/eumetsat_api.token)
+	EUMETSAT_API_TOKEN_T=$(( $(date +%s) + $(sed -ne 's/^.*"expires_in":\([0-9]\+\).*$/\1/p' $WORK_DIR/eumetsat_api.token)))
+	msg "Got new EUMETSAT API token $EUMETSAT_API_TOKEN valid until $(date -d @$EUMETSAT_API_TOKEN_T)"
+    else
+	fail "Could not get token"
+    fi
+}
+
+check_eumetsat_api_token() {
+    if [ -z "$EUMETSAT_API_TOKEN" ]; then
+	trace "No EUMETSAT API token"
+	refresh_eumetsat_api_token
+    else
+	local t_now=$(date +%s)
+	if [ $t_now -gt $EUMETSAT_API_TOKEN_T ]; then
+	    trace "EUMETSAT API token expired or about to expire soon"
+	    refresh_eumetsat_api_token
+	else
+	    trace "EUMETSAT API token should be valid"
+	fi
+    fi
+}
+
+product_type() {
+    local id=$1
+
+    case $id in
+        IASI_xxx_1C_*) ptyp=L1C;;
+        IASI_SND_02_*) ptyp=L2;;
+        *) fail "Unknown product type for product ID $id"
+    esac
+}
+
+do_iasi() {
+    local id=$1
+    local work=$WORK_DIR/$id
+
+    product_type $id
+    trace "Product type is $ptyp"
+    
+    mkdir -p $work
+    touch $work/.this_is_a_work_dir
+
+    local url="$EUMETSAT_BASE[$ptyp]/$id/entry?name=$id.nat"
+
+    trace "Need NAT file from $url"
+
+    trace "Will save under $IASI_SAVE"
+    mkdir -p $IASI_SAVE
+
+    local nat_out=$IASI_SAVE/$id
+    local nat_out_tmp=$IASI_SAVE/$id.tmp
+    local curl_stderr=$work/.curl_stderr
+    local rc
+    
+    if [ -e $nat_out ]; then
+	trace "File already downloaded as $nat_out"
+        (( num_downloaded ++ )) || true
+    else
+	trace "Re-downloading"
+	while true ; do
+	    msg "Sleeping for $delay"
+	    sleep $delay
+
+	    check_eumetsat_api_token
+	    local curl_cmd=(
+		curl
+		   --max-time $CURL_MAX_TIME
+		   --location
+		   --tr-encoding
+		   -f
+		   -k -H "Authorization: Bearer $EUMETSAT_API_TOKEN"
+		   "$url"
+	    )
+            msg "Downloading $url"
+
+            rc=0
+	    if (( HEADER_ONLY )) ; then
+		$curl_cmd 2>$curl_stderr | head -c 4096 >$nat_out_tmp || rc=1
+	    else
+		$curl_cmd 2>$curl_stderr -o $nat_out_tmp || rc=1
+	    fi
+
+	    if [[ $rc = 0 ]] && [[ -s $nat_out_tmp ]] ; then
+		msg "Downloaded $id"
+		   # "$url&access_token=$EUMETSAT_API_TOKEN" \
+		mv $nat_out_tmp $nat_out
+                (( num_downloaded ++ )) || true
+		confirm_eumetsat_api_token
+		break
+	    else
+		rm -f $nat_out_tmp
+
+		error "Could not download $url"
+                cat $curl_stderr
+		if grep -q '^curl:.*error: 429' $curl_stderr ; then
+		    msg "Being rate limited"
+		    sleep $delay_pause
+		    (( delay=delay_alpha*delay ))
+		    if (( delay > delay_max )) ; then
+			delay=$delay_max
+		    fi
+		else
+		    msg "Dropping token"
+		    drop_eumetsat_api_token
+		    sleep $delay_pause
+		fi
+	    fi
+	done
+    fi
+}
+
+subcmd_help() {
+    cat <<EOF
+iasidl IASI L1C/L2 download utility by ExH R&D S.A.R.L. <bd@exhrd.fr>
+
+Usage: $progname SUBCMD ARGS...
+
+Known subcommands
+=================
+help     - Display this help.  Also invoked if a --help or -h argument
+            is present.
+
+download - Download one or more L1C or L2 files.
+  Arguments:
+    --config CONFIG - Path to configuration file, mandatory
+    --id-file FILE  - Load product IDs from given file (can be used
+                    multiple times)
+    ID              - Add a product ID
+
+Configuration file
+==================
+Sourced shell script with KEY=VALUE syntax
+
+Keys:
+  WORK_DIR                - Work directory
+  LOG_FILE                - Output path for general log file (appended)
+  ERROR_LOG_FILE          - Output path for error log file (appended)
+  IASI_SAVE               - Directory where final downloaded files are to be
+                            placed
+  CURL_MAX_TIME           - Download time limit, in seconds, for each
+                            individual file
+  EUMETSAT_API_AUTH_PATH  - Path to file containing your API auth key, see
+                            https://api.eumetsat.int/api-key/
+  HEADER_ONLY             - If 1 only download the first 4096 bytes of each file
+  EUMETSAT_BASE_L1C       - Base URL for donwloading L1C files
+  EUMETSAT_BASE_L2        - Base URL for downloading L2 files
+EOF
+    exit 0
+}
+
+typeset -A ids
+typeset -a id_files
+
+subcmd_download() {
+    local config
+
+    while [[ $# -gt 0 ]]; do
+	case $1 in
+	    --config)
+		if (( $# >= 2 )); then
+		    if [[ -z $config ]]; then
+			msg "Configuration file: $2"
+			config=$2
+			shift 2
+		    else
+			fail "--config already specified"
+		    fi
+		else
+		    fail "--config requires an argument"
+		fi
+		;;
+            --id-file)
+		if (( $# >= 2 )); then
+                    msg "Will read IDs from file $2"
+                    id_files+=$2
+                    shift 2
+		else
+		    fail "--id-file requires an argument"
+		fi
+		;;
+            --*) fail "Unknown option $1"
+               ;;
+            IASI*)
+                msg "Adding ID $1"
+                ids[$1]=1
+                shift
+                ;;
+            *)
+                fail "Unhandled option $1"
+                ;;
+        esac
+    done
+
+    if [[ -z $config ]]; then
+        fail "Missing --config argument"
+    fi
+
+    if [[ -f $config ]]; then
+        msg "Sourcing configuration file from $config"
+        source $config
+    else
+        fail "Configuration file $config not found or is not a regular file"
+    fi
+
+    typeset -A EUMETSAT_BASE
+    EUMETSAT_BASE=(
+        [L1C]=$EUMETSAT_BASE_L1C
+        [L2]=$EUMETSAT_BASE_L2
+    )
+
+    msg "Creating work directory under $WORK_DIR"
+    mkdir -p $WORK_DIR
+
+    log_file=$LOG_FILE
+    error_log_file=$ERROR_LOG_FILE
+
+    local idf id
+
+    for idf in $id_files ; do
+        msg "Loading IDs from $idf"
+        while read id ; do
+            case $id in
+                IASI*)
+                    msg "Adding ID $id"
+                    ids[$id]=1
+                    ;;
+                *) msg "Ignoring line"
+                   ;;
+            esac
+        done <$idf
+    done
+
+    msg "IDs to download:"
+    for id in ${(@k)ids} ; do
+        msg2 $id
+    done
+
+    for id in ${(@k)ids} ; do
+        msg "Downloaded $num_downloaded / $#ids"
+	do_iasi $id
+    done
+
+    msg "Done, number of errors: $num_errors"
+    msg "Number of files downloaded or already present: $num_downloaded"
+    msg "Path: $IASI_SAVE"
+    
+    if [[ $num_errors -gt 0 ]]; then
+        exit 2
+    fi
+}
+
+if [[ $# = 0 ]]; then
+    fail "Specify subcommand (help or download)"
+fi
+
+check_help() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -h|--help) subcmd_help;;
+            *) shift;
+        esac
+    done
+}
+
+check_help $*
+
+subcmd=$1
+shift
+
+case $subcmd in
+    help) subcmd_help $*;;
+    download) subcmd_download $*;;
+    *) fail "Unknown subcommand $subcmd; try --help"
+esac
